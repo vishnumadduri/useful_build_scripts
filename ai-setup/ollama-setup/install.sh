@@ -5,6 +5,7 @@
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$HERE/lib/common.sh"
+source "$HERE/lib/switch.sh"
 
 REPO="${OLLAMA_REPO:-ollama/ollama}"
 GH_API="https://api.github.com/repos/$REPO"
@@ -23,25 +24,39 @@ Options:
   -c, --check          Only report installed vs latest version (exit 10 if an update exists)
   -f, --force          Reinstall even if already up to date
       --version VER    Install a specific release (e.g. 0.12.3) instead of the latest
+      --backend NAME   Also switch to this GPU backend (amd or nvidia) and confirm
+                       Ollama uses it; same as running ./use-<NAME>.sh afterwards
       --no-start       Do not enable/start the service
   -h, --help           Show this help
+
+A backend that is already configured is kept. After an update it is re-checked,
+and the previous Ollama version is restored if the new one stops using that GPU.
 
 Environment: OLLAMA_INSTALL_PREFIX (default /usr/local, used on first install)
 USAGE
 }
 
-CHECK=0; FORCE=0; PIN=""; START=1
+CHECK=0; FORCE=0; PIN=""; START=1; BACKEND=""
 while (($#)); do
   case "$1" in
     -c|--check) CHECK=1 ;;
     -f|--force) FORCE=1 ;;
     --version) PIN="${2:?--version needs a value}"; shift ;;
+    --backend)
+      BACKEND="${2:-}"
+      [[ $BACKEND == amd || $BACKEND == nvidia ]] || { err "--backend needs 'amd' or 'nvidia'"; exit 2; }
+      shift ;;
     --no-start) START=0 ;;
     -h|--help) usage; exit 0 ;;
     *) err "Unknown option: $1"; usage >&2; exit 2 ;;
   esac
   shift
 done
+
+if [[ -n $BACKEND ]]; then
+  ((!CHECK)) || { err "--backend cannot be combined with --check (which changes nothing)."; exit 2; }
+  ((START))  || { err "--backend cannot be combined with --no-start (switching restarts the service)."; exit 2; }
+fi
 
 ((CHECK)) || { ensure_root "$@"; init_state; }
 TMP_DIRS=()
@@ -78,6 +93,20 @@ if has_nvidia_hw; then
     warn "NVIDIA GPU found but the driver is not working - ./use-nvidia.sh will refuse until fixed."
   fi
 fi
+
+# Fail before downloading anything if the requested backend cannot work here.
+# The full validation runs in switch_backend, once the libraries are installed.
+case "$BACKEND" in
+  amd)
+    [[ $ARCH == amd64 ]] || die "--backend amd needs x86_64; Ollama has no ROCm bundle for $ARCH."
+    has_amd_hw || die "--backend amd: no AMD GPU found on the PCI bus."
+    [[ -e /dev/kfd ]] || die "--backend amd: /dev/kfd is missing (amdgpu driver not ready)."
+    ;;
+  nvidia)
+    has_nvidia_hw || die "--backend nvidia: no NVIDIA GPU found on the PCI bus."
+    nvidia-smi -L >/dev/null 2>&1 || die "--backend nvidia: the NVIDIA driver is not working."
+    ;;
+esac
 
 # ------------------------------------------------- version discovery ----
 hdr "Versions"
@@ -198,6 +227,31 @@ models_notice() {
   return 0
 }
 
+# After an update, confirm the already configured backend is still picked up.
+# Returns 1 only when Ollama positively reports something else.
+recheck_backend() { # <since>
+  local b rc=0; b="$(current_backend)"
+  ((START)) && [[ $b != none ]] || return 0
+  # About to switch to the other GPU; switch_backend verifies that one.
+  [[ -z $BACKEND || $BACKEND == "$b" ]] || return 0
+  info "Checking that the configured '$b' backend still works..."
+  VERIFY_FOUND=""
+  verify_gpu "$b" "$1" 25 || rc=$?
+  case $rc in
+    0) ok "Ollama is still using the '$b' backend." ;;
+    2) warn "Ollama did not log device discovery; could not confirm the '$b' backend. Run ./ollama-status.sh to check." ;;
+    *) err "The new version does not use the '$b' backend (reported: ${VERIFY_FOUND:-none})."; return 1 ;;
+  esac
+}
+
+# Must run last: switch_backend exits the script if the switch fails (after
+# restoring the previous GPU configuration). It must stay in this process, since
+# a child ./use-*.sh would be refused by the lock held here.
+apply_backend() {
+  [[ -n $BACKEND ]] || return 0
+  switch_backend "$BACKEND" "./use-$BACKEND.sh"
+}
+
 next_steps() {
   hdr "Next steps"
   local b; b="$(current_backend)"
@@ -212,7 +266,9 @@ next_steps() {
 
 if ((UP_TO_DATE)); then
   finish_service || die "Service failed to start. Inspect: journalctl -u $SERVICE_NAME -n 50"
-  models_notice; next_steps
+  models_notice
+  apply_backend
+  next_steps
   exit 0
 fi
 
@@ -309,6 +365,7 @@ ok "Installed to $BIN_DIR/ollama and $LIB_DST ($(installed_backends))"
 NEW_VER="$(ollama_installed_version)"
 [[ $NEW_VER == "$LATEST" ]] || warn "Installed binary reports '$NEW_VER' (expected $LATEST)."
 
+SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 if ! finish_service; then
   err "Service did not come up with the new version."
   if [[ -d $OLD/lib-ollama || -e $OLD/ollama ]]; then
@@ -318,7 +375,16 @@ if ! finish_service; then
   fi
   die "Service failed to start. Inspect: journalctl -u $SERVICE_NAME -n 50"
 fi
+if ! recheck_backend "$SINCE"; then
+  if [[ -d $OLD/lib-ollama && -e $OLD/ollama ]]; then
+    restore_old_install
+    restart_service || die "The previous version was restored but does not start. Inspect: journalctl -u $SERVICE_NAME -n 50"
+    die "Update undone: Ollama ${INSTALLED:-(previous version)} was restored. Inspect: journalctl -u $SERVICE_NAME -n 100"
+  fi
+  die "GPU check failed. Inspect: journalctl -u $SERVICE_NAME -n 100"
+fi
 rm -rf "$OLD"
 ok "Ollama ${NEW_VER:-$LATEST} is installed${INSTALLED:+ (was $INSTALLED)}"
 models_notice
+apply_backend
 next_steps

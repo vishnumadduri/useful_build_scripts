@@ -4,8 +4,10 @@ One Ollama installation, two GPU backends. Switch between the **AMD Radeon AI PR
 
 ```bash
 ./install.sh          # install / update Ollama (only downloads when a newer release exists)
+./install.sh --backend amd   # install / update and switch to the AMD GPU in one step
 ./use-amd.sh          # run Ollama on the AMD R9700 (ROCm)
 ./use-nvidia.sh       # run Ollama on the NVIDIA GPU (CUDA)
+./ollama-run.sh nvidia <model>   # run one model on a chosen GPU (amd or nvidia), no switching
 ./ollama-status.sh    # what is running, on which GPU, and is it accelerated?
 ./rollback.sh         # undo the last switch
 ./ollama-models.sh    # where models live, move them
@@ -22,7 +24,7 @@ Switching only rewrites a systemd drop-in, `/etc/systemd/system/ollama.service.d
 
 | Backend | Environment written |
 |---|---|
-| `amd` | `CUDA_VISIBLE_DEVICES=-1`, `ROCR_VISIBLE_DEVICES=<supported AMD GPU ids>` |
+| `amd` | `CUDA_VISIBLE_DEVICES=-1`, `ROCR_VISIBLE_DEVICES=<supported AMD GPU ids>`, `HIP_VISIBLE_DEVICES=<0..n-1>` (needed because AMD's HIP runtime otherwise obeys `CUDA_VISIBLE_DEVICES` and hides the AMD GPU too) |
 | `nvidia` | `HIP_VISIBLE_DEVICES=-1`, `ROCR_VISIBLE_DEVICES=-1` (and `CUDA_VISIBLE_DEVICES=<ids>` if `NVIDIA_GPU_IDS` is set) |
 
 Both backends also set `OLLAMA_VULKAN=0`, so Ollama only uses native ROCm or CUDA and never the bundled Vulkan backend. A switch that ends up on Vulkan is treated as a failure and rolled back.
@@ -33,6 +35,7 @@ Your own drop-ins and the main unit file are never touched.
 
 ```bash
 ./install.sh              # install, or update if a newer release exists
+./install.sh --backend amd      # install/update, then switch to AMD (or: nvidia)
 ./install.sh --check      # report installed vs latest; exit code 10 if an update exists
 ./install.sh --force      # reinstall the current version
 ./install.sh --version 0.40.0   # pin a specific release
@@ -42,6 +45,8 @@ Your own drop-ins and the main unit file are never touched.
 - Nothing is downloaded when the installed version is current.
 - Archives are verified against the release's `sha256sum.txt`.
 - The previous binary and libraries are kept until the new version starts successfully; if it does not, they are restored automatically.
+- `--backend amd|nvidia` does the same as running `./use-amd.sh` / `./use-nvidia.sh` after the install, including validation, verification and rollback. It also works when Ollama is already up to date. If the switch fails, the GPU configuration is restored but the updated Ollama stays installed.
+- The chosen backend survives later updates, so a plain `./install.sh` is enough from then on. After each update the script checks Ollama still uses that backend; if Ollama reports a different one or CPU only, the previous version is restored.
 - Creates the `ollama` user and systemd unit only if missing; an existing unit is left alone.
 - Requires: `curl`, `python3`, `tar`, `zstd`, `systemd`. Linux on x86_64 (CUDA + ROCm) or aarch64 (CUDA/CPU).
 
@@ -73,6 +78,21 @@ Running the same switch twice is a no-op. Restarting unloads loaded models; the 
 ### Per-backend tuning
 
 Put `KEY=VALUE` lines in `config/amd.env` or `config/nvidia.env` (e.g. `OLLAMA_FLASH_ATTENTION=1`, `HSA_OVERRIDE_GFX_VERSION=...`). They are added to the drop-in on the next switch.
+
+## Running one model on a chosen GPU
+
+```bash
+./ollama-run.sh nvidia qwen3:1.7b
+./ollama-run.sh amd gpt-oss "Explain KV caches" --verbose   # extra arguments go to `ollama run`
+```
+
+Runs the model without changing or restarting the main service, so both GPUs can be used at once. No root needed.
+
+- If the main service is already dedicated to that GPU (`./use-amd.sh` / `./use-nvidia.sh`), it is used directly. Otherwise a temporary second server that only sees that GPU is started (port 11435 for NVIDIA, 11436 for AMD) and stopped when the last run using it ends.
+- It refuses to run if the temporary server reports anything other than CUDA (nvidia) or ROCm (amd).
+- It shares the main service's models. Missing models are downloaded through the main service.
+- The temporary server uses `config/<backend>.env` but not the size set by `./ollama-context.sh`. Set it per run: `OLLAMA_CONTEXT_LENGTH=8192 ./ollama-run.sh nvidia ...`.
+- The servers do not coordinate VRAM: a model the main service has loaded on the same GPU still takes up space.
 
 ## Rollback
 
@@ -135,7 +155,7 @@ Useful variables: `OLLAMA_INSTALL_PREFIX` (first install location), `OLLAMA_API_
 ## Layout
 
 ```
-install.sh  use-amd.sh  use-nvidia.sh  rollback.sh  ollama-status.sh  ollama-models.sh  ollama-context.sh
+install.sh  use-amd.sh  use-nvidia.sh  rollback.sh  ollama-run.sh  ollama-status.sh  ollama-models.sh  ollama-context.sh
 lib/common.sh   detection, systemd helpers, backups, validation
 lib/switch.sh   shared switch + auto-rollback logic
 config/         optional per-backend environment overrides

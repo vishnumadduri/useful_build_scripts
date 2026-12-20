@@ -232,6 +232,33 @@ user_env_lines() {
   done <"$f"
 }
 
+# gpu_env <amd|nvidia> <device-ids or empty>
+# KEY=VALUE lines that limit an Ollama server to one vendor's GPUs.
+gpu_env() {
+  local backend="$1" ids="${2:-}" n
+  # Native backends only (ROCm / CUDA); never fall back to the Vulkan backend.
+  echo "OLLAMA_VULKAN=0"
+  case "$backend" in
+    amd)
+      # Hide NVIDIA devices; expose only the supported AMD GPU(s).
+      echo "CUDA_VISIBLE_DEVICES=-1"
+      [[ -n $ids ]] && echo "ROCR_VISIBLE_DEVICES=$ids"
+      # AMD's HIP runtime also obeys CUDA_VISIBLE_DEVICES unless
+      # HIP_VISIBLE_DEVICES is set, so without this the AMD GPU is hidden too.
+      # HIP numbers the GPUs left after the ROCR filter, starting at 0.
+      if [[ -n $ids ]]; then n="$(tr ',' '\n' <<<"$ids" | wc -l)"; else n="$(amd_gpu_list | wc -l)"; fi
+      ((n > 0)) && echo "HIP_VISIBLE_DEVICES=$(seq -s, 0 $((n - 1)))"
+      ;;
+    nvidia)
+      # Hide AMD devices; expose NVIDIA (all, or the requested ids).
+      echo "HIP_VISIBLE_DEVICES=-1"
+      echo "ROCR_VISIBLE_DEVICES=-1"
+      [[ -n $ids ]] && echo "CUDA_VISIBLE_DEVICES=$ids"
+      ;;
+  esac
+  return 0
+}
+
 # render_gpu_dropin <amd|nvidia> <device-ids or empty>
 render_gpu_dropin() {
   local backend="$1" ids="${2:-}"
@@ -239,21 +266,7 @@ render_gpu_dropin() {
   printf '# Managed by ollama-setup (use-amd.sh / use-nvidia.sh). Manual edits are overwritten.\n'
   printf '[Service]\n'
   printf 'Environment="OLLAMA_SETUP_BACKEND=%s"\n' "$backend"
-  # Native backends only (ROCm / CUDA); never fall back to the Vulkan backend.
-  printf 'Environment="OLLAMA_VULKAN=0"\n'
-  case "$backend" in
-    amd)
-      # Hide NVIDIA devices; expose only the supported AMD GPU(s).
-      printf 'Environment="CUDA_VISIBLE_DEVICES=-1"\n'
-      [[ -n $ids ]] && printf 'Environment="ROCR_VISIBLE_DEVICES=%s"\n' "$ids"
-      ;;
-    nvidia)
-      # Hide AMD devices; expose NVIDIA (all, or the requested ids).
-      printf 'Environment="HIP_VISIBLE_DEVICES=-1"\n'
-      printf 'Environment="ROCR_VISIBLE_DEVICES=-1"\n'
-      [[ -n $ids ]] && printf 'Environment="CUDA_VISIBLE_DEVICES=%s"\n' "$ids"
-      ;;
-  esac
+  gpu_env "$backend" "$ids" | sed 's/.*/Environment="&"/'
   user_env_lines "$backend"
 }
 
